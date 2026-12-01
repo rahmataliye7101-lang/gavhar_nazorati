@@ -825,6 +825,62 @@ def fiks_xato(cfg, r, g, s, chegara, pul_1gr):
     return True
 
 
+def fiks_fifo(cfg, r, g, s, chegara, pul_1gr):
+    """ВОЗВРАТ НАВБАТ БИЛАН (01.12.2026, фойдаланувчи қоидаси): пулга тушмаган товар — возврат; ойлар ЭСКИСИДАН бошлаб
+    (сентябр → октябр → ноябр …): аввалги ой жамиси тугамагунча кейингисига ўтилмайди. Ой ичида — аввал ўз тош тури,
+    тугаса шу ойнинг бошқа тури ҳисобидан. Товар нархи қайси ойга яқинлиги аҳамиятсиз — назорат ой жамиси (сумма + грамм).
+    Нарх пул нархига ҳамма возврат нархларидан яқинроқ бўлса (ёки возврат нархларидан 3 $ дан узоқ) — возврат эмас, пул хатоси.
+    True — ёпилди, False — возврат эмас."""
+    sana = r.get("sana") or ""
+    f1 = s / g
+    oylar = [f for f in fiks_list(cfg) if f.get("faol") is not False and not (sana and sana[:7] < f["oy"])]
+    if not oylar:
+        return False
+    narxlar = [f["turlar"][c]["summa"] / f["turlar"][c]["gramm"] for f in oylar for c in fiks_nomzod(r)
+               if c in f["turlar"] and f["turlar"][c].get("gramm")]
+    if not narxlar:
+        narxlar = [x["summa"] / x["gramm"] for f in oylar for x in f["turlar"].values() if x.get("gramm")]
+    if not narxlar:
+        return False
+    yaqin = min(abs(f1 - p_) for p_ in narxlar)
+    if pul_1gr and abs(f1 - pul_1gr) < yaqin:
+        return False  # пул нархига яқинроқ — янги товар, пул хатоси
+    if yaqin > 3.0:
+        return False  # ҳеч бир возврат нархига ўхшамайди
+    f = next((f for f in oylar if fiks_oy_qoldi(f) >= s - 1), None)
+    tugagan_ = f is None
+    if tugagan_:
+        f = oylar[-1]
+    c = next((c for c in fiks_nomzod(r) if c in f["turlar"]), None) or max(f["turlar"], key=lambda k: f["turlar"][k]["summa"] - f["turlar"][k].get("_used", 0.0))
+    x = f["turlar"][c]
+    p_ = x["summa"] / x["gramm"] if x.get("gramm") else None
+    nom = oy_nom(f["oy"])
+    oldin = [oy_nom(o["oy"]) for o in oylar if o["oy"] < f["oy"]]
+    if tugagan_:
+        q0 = max(0.0, fiks_oy_qoldi(f))
+        bq = fiks_ayir(f, x, q0)
+        x["_ortiq"] = x.get("_ortiq", 0.0) + (s - q0)
+        x["_n"] = x.get("_n", 0) + 1; x["_g"] = x.get("_g", 0.0) + g
+        r.update(transh="возврат", vozvrat_qism="Ф" + f["oy"], hisob=s, hisob_1gr=f1, fakt_1gr=f1, farq_gr=0.0, farq=0.0,
+                 holat="⚠ возврат тугаган", fiks_ort=p_, fiks_ayir=q0, fiks_ortiq=s - q0,
+                 vozvrat_manba=f"фиксация {nom}: ҳамма ой возвратлари ТУГАГАН, {s - q0:,.2f} $ ортиқча",
+                 izoh=(f"Возврат ТУГАГАН: ҳамма ой фиксациялари ({', '.join(oy_nom(o['oy']) for o in oylar)}) ишлатиб бўлинган, "
+                       f"бу товар {s:,.2f} $. Ортиқчаси {s - q0:,.2f} $ — пулдан ҳам айирилмади. Янги ой возвратини киритинг ёки Gavhar билан солиштиринг."))
+        return True
+    bq = fiks_ayir(f, x, s); x["_n"] = x.get("_n", 0) + 1; x["_g"] = x.get("_g", 0.0) + g
+    r.update(transh="возврат", vozvrat_qism="Ф" + f["oy"], hisob=s, hisob_1gr=f1, fakt_1gr=f1, farq_gr=0.0, farq=0.0,
+             holat="✓ возврат товар", fiks_ort=p_, fiks_boshqa=bq,
+             vozvrat_manba=(f"фиксация {nom}: «{x.get('_nom', c)}» (ойда қолди {fiks_oy_qoldi(f):,.0f} $), {g:.2f} гр × {f1:.2f} $/гр"),
+             izoh=(f"Возврат товар — {nom} фиксациясидан ({'олдинги ' + ', '.join(oldin) + ' тугаган, ' if oldin else ''}навбат бўйича) "
+                   f"«{x.get('_nom', c)}» дан айирилди. 1 гр {f1:.2f} $" + (f" (шу ой «{x.get('_nom', c)}» ўртачаси {p_:.2f})" if p_ else "")
+                   + f". {nom} да қолди {fiks_oy_qoldi(f):,.2f} $." + fiks_boshqa_izoh(x, f, bq, s)))
+    return True
+
+
+def fiks_navbat(cfg):
+    return (cfg.get("fiks_tartib") or "navbat") == "navbat"
+
+
 def fiks_stats(cfg):
     out = []
     for f in fiks_list(cfg):
@@ -1707,7 +1763,11 @@ def _compute(cfg, ledger, returns=None):
                                 r["_tosh_pul"] = (tr[tj]["no"], tt, pj)
                             break
         # пулларнинг ҳеч бирига тушмади — возврат фиксациясидан (тош тури қиймати)
-        if fk and s is not None and not sakrash and abs(s / g - cost / g) > chegara:
+        if fk and s is not None and not sakrash and abs(s / g - cost / g) > chegara and fiks_navbat(cfg):
+            if fiks_fifo(cfg, r, g, s, chegara, cost / g):  # возврат навбат билан: эски ойдан бошлаб
+                out.append(r)
+                continue
+        elif fk and s is not None and not sakrash and abs(s / g - cost / g) > chegara:
             fr = fiks_try(cfg, r, g, s, chegara)
             if fr is True:
                 out.append(r)
@@ -2872,10 +2932,13 @@ def sana_tekshir(cfg, rows, returns=None):
                    f"{t2['no']}-пул ({_dmy(t2['sana'])}) нархида тўғри: {narx(t2, r['tur']):.2f} $/гр.", sak=True)
             out.append(r)
             continue
-        if cfg.get("vozvrat_fiks") and fiks_try(cfg, r, g, sm, chegara) is True:  # возврат фиксацияси (тош тури қиймати)
+        if cfg.get("vozvrat_fiks") and fiks_navbat(cfg) and fiks_fifo(cfg, r, g, sm, chegara, p0):  # возврат навбат билан
             out.append(r)
             continue
-        if cfg.get("vozvrat_fiks") and fiks_xato(cfg, r, g, sm, chegara, p0):  # возврат товар (фиксацияга яқин) — возврат суммасидан
+        if cfg.get("vozvrat_fiks") and not fiks_navbat(cfg) and fiks_try(cfg, r, g, sm, chegara) is True:  # возврат фиксацияси (тош тури қиймати)
+            out.append(r)
+            continue
+        if cfg.get("vozvrat_fiks") and not fiks_navbat(cfg) and fiks_xato(cfg, r, g, sm, chegara, p0):  # возврат товар (фиксацияга яқин) — возврат суммасидан
             out.append(r)
             continue
         # ❌ хато — асос пул нархи бўйича
