@@ -395,6 +395,26 @@ async def api_yuklash(request):
             if tur_ == "auto":
                 tur_ = "oylik" if (N.eski_faktura(B.load_cfg(), allrows) or N.otgan_oy(allrows)) else "faktura"
         has = lambda p: DEV or B.has_perm(uid, p)
+        fx = await asyncio.to_thread(N.fiks_excel_parse, str(path), B.TYPE_ALIASES) if len(paths) == 1 and tur_ in ("auto", "vozvrat") else None
+        if fx:  # Gavhar «Ноябрь — возврат» жадвали — возврат фиксацияси
+            if not has("vozvrat_yuklash"):
+                return web.json_response({"errors": ["Рухсат йўқ: возврат юклаш"]}, status=403)
+            res, errs, jami = fx
+            if errs or not res:
+                return web.json_response({"errors": ["Возврат жадвали ўқилмади: " + "; ".join(errs or ["маълумот йўқ"])]}, status=400)
+            async with B.LOCK:
+                cfg = B.load_cfg()
+                lst = cfg.setdefault("vozvrat_fiks", [])
+                for oy, T in res.items():
+                    lst[:] = [f for f in lst if f["oy"] != oy]
+                    lst.append({"oy": oy, "turlar": T, "manba": f"Mini app Excel: {fname}, {dt.date.today()}"})
+                B.save_cfg(cfg)
+            text = "✅ Возврат фиксацияси сақланди:\n" + "\n".join(
+                f"{N.oy_nom(oy)}: " + ", ".join(f"{'Браслет/Занжир' if n == 'Браслет' else n} {x.get('gramm') or 0:,.2f} гр / {x['summa']:,.2f} $" for n, x in T.items())
+                + f" · жами {sum(x.get('gramm') or 0 for x in T.values()):,.2f} гр / {sum(x['summa'] for x in T.values()):,.2f} $" for oy, T in res.items())
+            if jami:
+                text += f"\nGavhar «Жами»: {jami['gramm']:,.2f} гр / {jami['summa']:,.2f} $"
+            return web.json_response({"ok": True, "tur": "vozvrat", "text": text})
         if tur_ == "auto":
             if await asyncio.to_thread(B.looks_like_returns, str(path), fname):
                 tur_ = "vozvrat"
@@ -1271,6 +1291,8 @@ def make_bot():
     app.add_handler(CallbackQueryHandler(B.qqs_cb, pattern="^qq_"))
     app.add_handler(CallbackQueryHandler(B.returns_cb, pattern="^rv_"))
     app.add_handler(CallbackQueryHandler(B.qoshish_cb, pattern="^pq_"))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, B.photo))
+    app.add_handler(CallbackQueryHandler(B.fiks_rasm_cb, pattern="^fr_"))
     app.add_handler(MessageHandler(filters.Document.ALL, B.document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, B.on_text))
     app.add_error_handler(B.on_error)

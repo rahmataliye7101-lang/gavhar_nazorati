@@ -941,7 +941,8 @@ def fiks_matn_parse(text, aliases):
                  "sentyabr": 8, "oktyabr": 9, "noyabr": 10, "dekabr": 11}.get(next((w for w in ("sentyabr", "oktyabr", "noyabr", "dekabr", "avgust", "iyul", "iyun", "aprel", "mart", "fevral", "yanvar") if w in ll), ""))
         if m or k is not None:
             y = re.search(r"20\d\d", ll)
-            oy = f"{m.group(2)}-{int(m.group(1)):02d}" if m else f"{y.group(0) if y else yil}-{k + 1:02d}"
+            yy = int(y.group(0)) if y else (yil - 1 if k + 1 > dt.date.today().month + 1 else yil)  # январда «Декабрь» — ўтган йил
+            oy = f"{m.group(2)}-{int(m.group(1)):02d}" if m else f"{yy}-{k + 1:02d}"
             res.setdefault(oy, {})
         if "жами" in ll or "итого" in ll or "jami" in ll:
             continue
@@ -978,6 +979,102 @@ def fiks_matn_parse(text, aliases):
     if not res and not errs:
         errs.append("тош тури ва қиймати топилмади (мас. «Сентябрь» ва остида «Вакс 2 348,83 577 $ 219 071,37»)")
     return res, errs
+
+FIKS_SOZ = re.compile(r"возв|возрат|фиксац|fiksats|vozvrat|сегмент", re.I)
+
+
+def fiks_matnmi(text):
+    """Матн возврат фиксацияси жадвалими: «Ноябрь — возврат» / «Фиксация» + камида 2 та сегмент қатори (сонлар билан), биржа йўқ."""
+    t = (text or "").lower()
+    if not FIKS_SOZ.search(t) or re.search(r"биржа|birja", t):
+        return False
+    seg = sum(1 for l in t.splitlines() if re.search(r"бриллиант|фианит|вакс|дорика|браслет|занжир", l) and re.search(r"\d", l))
+    return seg >= 2
+
+
+def fiks_excel_parse(path, aliases):
+    """Gavhar «Ноябрь — возврат» Excel жадвали (Сегмент, Грамм, Штук, Сумма, $/грамм) → (res, errs, jami).
+    Фактура эмаслиги: кичик жадвал (≤ 25 қатор), «возврат/фиксация/сегмент» сўзи бор ва камида 3 та қатор
+    биринчи катагида сегмент номи (Бриллиант, Вакс …) ва ёнида сонлар. Мос келмаса — None."""
+    import openpyxl
+    try:
+        wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    except Exception:
+        return None
+    SEG = re.compile(r"^(бриллиант|брилиант|фианит|вакс|дорика|браслет|занжир|ван клиф|детский|кузсиз|кўзсиз)", re.I)
+    for ws in wb.worksheets:
+        rows, seg = [], 0
+        for i, r in enumerate(ws.iter_rows(values_only=True)):
+            vals = [v for v in r if v not in (None, "")]
+            if not vals:
+                continue
+            if len(rows) >= 25:
+                rows = None
+                break
+            nums = [v for v in vals[1:] if isinstance(v, (int, float)) or re.fullmatch(r"\s*[\d\s.,]+\s*", str(v))]
+            if isinstance(vals[0], str) and SEG.match(vals[0].strip()) and len(vals[0]) < 30 and len(nums) >= 2:
+                seg += 1
+            # катаклар « ; » билан — сонлар бир-бирига қўшилиб кетмасин
+            rows.append(" ; ".join(f"{v:.2f}" if isinstance(v, float) else str(v) for v in vals))
+        if not rows or seg < 3:
+            continue
+        text = "\n".join(rows)
+        if not FIKS_SOZ.search(text + " " + ws.title):
+            continue
+        OYRE = r"январ|феврал|март|апрел|май|июн|июл|август|сентябр|октябр|ноябр|декабр"
+        if not re.search(OYRE, text.lower()):
+            if not re.search(OYRE, ws.title.lower()):
+                continue  # ой номи йўқ — бу возврат жадвали эмас (ёки бошқа маълумот)
+            text = ws.title + "\n" + text  # ой номи варақ номида
+        res, errs = fiks_matn_parse(text, aliases)
+        if not res:
+            continue
+        jami = None
+        for l in rows:
+            if re.search(r"жами|итого|jami", l.lower()):
+                ns = [_fnum(x) for x in re.findall(_NUM, l)]
+                if len(ns) >= 2:
+                    jami = dict(gramm=ns[0], summa=max(ns))
+        return res, errs, jami
+    return None
+
+
+def rasm_matn(path):
+    """Расмдаги матн (Tesseract OCR, рус). Tesseract ўрнатилмаган бўлса — None."""
+    import shutil, subprocess
+    exe = shutil.which("tesseract")
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, str(path), "-", "-l", "rus", "--psm", "6"], capture_output=True, text=True, timeout=60)
+        return out.stdout
+    except Exception:
+        return None
+
+
+def fiks_tekshir_jami(res, text):
+    """Ўқилган фиксацияни текширади: қаторлар йиғиндиси = «Жами» қатори; ҳар қаторда сумма ÷ грамм = «$/грамм» устуни.
+    Қайтаради: (jami | None, огоҳлантиришлар рўйхати)."""
+    ogoh, jami = [], None
+    for l in (text or "").splitlines():
+        ll = l.lower()
+        if re.search(r"жами|итого|jami", ll):
+            ns = [_fnum(x) for x in re.findall(_NUM, l)]
+            if len(ns) >= 2:
+                jami = dict(gramm=ns[0], summa=max(ns))
+            continue
+        ns = [_fnum(x) for x in re.findall(_NUM, l)]
+        if len(ns) >= 4 and ns[0] > 0:  # грамм, штук, сумма, $/грамм
+            if abs(ns[2] / ns[0] - ns[3]) > 0.05:
+                ogoh.append(f"«{l.strip()[:40]}»: сумма ÷ грамм = {ns[2] / ns[0]:.2f}, жадвалда {ns[3]:.2f}")
+    for oy, T in res.items():
+        js, jg = sum(x["summa"] for x in T.values()), sum(x.get("gramm") or 0 for x in T.values())
+        if jami and (abs(jami["summa"] - js) > 1 or abs(jami["gramm"] - jg) > 0.05):
+            ogoh.append(f"қаторлар йиғиндиси {jg:,.2f} гр / {js:,.2f} $, «Жами» қаторида {jami['gramm']:,.2f} гр / {jami['summa']:,.2f} $")
+    if not jami:
+        ogoh.append("«Жами» қатори ўқилмади — йиғиндини ўзингиз солиштиринг")
+    return jami, ogoh
+
 
 def qism_stats(cfg):
     """Суммали возврат қисмлари: берилган / қолган."""

@@ -1278,7 +1278,7 @@ def fiks_holat_matn(cfg=None):
           "қолганлари тош тури бўйича (Ван Клиф — Дорика). Товар нархи энг яқин ой фиксациясига тушади ва унинг СУММАСИДАН айирилади; "
           "фиксация тугаса — бошқа ойга ўтказилмайди, «⚠ возврат тугаган» бўлиб чиқади.",
           "Excel: «Ой бошидан» (ҳар пул ва возвратдан қанча, ҳар фактура изоҳи билан), «Хулоса» (ой × тур), «Фактуралар бўйича», «Возвратга кирмаганми», «Нархи фарқли возврат» ва ҳар ой товарма-товар.",
-          "", "Янгилаш: «Фиксация» сўзи, ой номи ва Gavhar жадвалини (Excel дан нусха) юборинг — шу ой қайта ёзилади."]
+          "", "Янги ой: Gavhar «Ноябрь — возврат» жадвалини Excel файл қилиб ташланг ёки матнини нусхалаб юборинг — шу ой қўшилади (бор бўлса қайта ёзилади)."]
     return "\n".join(L), rows, cfg
 
 
@@ -1319,18 +1319,8 @@ async def fiks_cmd(update: Update, ctx):
         log.exception("vozvrat yigma")
 
 
-async def fiks_matn(update: Update, ctx, text):
-    """«Фиксация» матни: Gavhar ой бўйича возврат жадвали (сегмент, грамм, штук, сумма)."""
-    if not re.search(r"фиксац|fiksats|фикс\b", text or "", re.I):
-        return False
-    if not has_perm(update.effective_user.id, "vozvrat_yuklash"):
-        await update.message.reply_text(f"⛔ Сизда бу учун рухсат йўқ: {PERMS['vozvrat_yuklash']}.")
-        return True
-    res, errs = nazorat.fiks_matn_parse(text, TYPE_ALIASES)
-    if errs or not res:
-        await update.message.reply_text("❌ Фиксация ўқилмади: " + "; ".join(errs or ["маълумот йўқ"]) +
-                                        "\nНамуна:\nФиксация\nСентябрь\nБриллиант 3 310,22 732 $ 315 471,77\nВакс 2 348,83 577 $ 219 071,37\n...")
-        return True
+async def fiks_saqla(update: Update, res, manba, jami=None):
+    """Возврат фиксациясини сақлайди (шу ой бўлса — қайта ёзилади) ва жами текширувини кўрсатади."""
     async with LOCK:
         cfg = load_cfg()
         lst = cfg.setdefault("vozvrat_fiks", [])
@@ -1339,14 +1329,87 @@ async def fiks_matn(update: Update, ctx, text):
             old = next((f for f in lst if f["oy"] == oy), None)
             if old:
                 lst.remove(old)
-            lst.append({"oy": oy, "turlar": T, "manba": f"Telegram бот, {dt.date.today()}"})
-            L.append(f"{'🔄' if old else '➕'} {nazorat.oy_nom(oy)}: " + ", ".join(
-                f"{'Браслет/Занжир' if n == 'Браслет' else n} {x['summa']:,.2f} $" for n, x in T.items())
-                     + f" · жами {sum(x['summa'] for x in T.values()):,.2f} $")
+            lst.append({"oy": oy, "turlar": T, "manba": manba})
+            js, jg = sum(x["summa"] for x in T.values()), sum(x.get("gramm") or 0 for x in T.values())
+            L.append(f"{'🔄 қайта ёзилди' if old else '➕ қўшилди'} — {nazorat.oy_nom(oy)} возврати:")
+            L += [f"   • {'Браслет/Занжир' if n == 'Браслет' else n}: {x.get('gramm') or 0:,.2f} гр · {x['summa']:,.2f} $"
+                  + (f" · {x['summa'] / x['gramm']:,.2f} $/гр" if x.get("gramm") else "") for n, x in T.items()]
+            L.append(f"   ЖАМИ: {jg:,.2f} гр · {js:,.2f} $")
+            if jami and len(res) == 1:
+                ok = abs(jami["summa"] - js) <= 1 and abs(jami["gramm"] - jg) <= 0.05
+                L.append(f"   {'✅' if ok else '⚠'} Gavhar жадвалидаги «Жами»: {jami['gramm']:,.2f} гр · {jami['summa']:,.2f} $"
+                         + ("" if ok else " — МОС ЭМАС, қаторларни текширинг"))
         save_cfg(cfg)
-    await update.message.reply_text("✅ Возврат фиксацияси сақланди:\n" + "\n".join(L) + "\n\nЖами жадвал суммаси Gavhar жадвалидаги «Жами» билан бир хилми — текширинг.")
-    await send_long(update.message, (await asyncio.to_thread(fiks_holat_matn))[0])
+    await update.effective_message.reply_text(
+        "✅ Возврат фиксацияси сақланди:\n" + "\n".join(L)
+        + "\n\nБу ой возвратидан берилган товарлар шу нархлар бўйича текширилади (товар нархи қайси ойга яқин бўлса — ўша ойдан). "
+          "Ҳамма фактуралар қайта ҳисобланди.")
+    await send_long(update.effective_message, (await asyncio.to_thread(fiks_holat_matn))[0])
+
+
+async def fiks_matn(update: Update, ctx, text):
+    """Возврат фиксацияси матни: «Фиксация» ёки «Ноябрь — возврат» + сегмент қаторлари (грамм, штук, сумма)."""
+    if not (re.search(r"фиксац|fiksats|фикс\b", text or "", re.I) or nazorat.fiks_matnmi(text)):
+        return False
+    if not has_perm(update.effective_user.id, "vozvrat_yuklash"):
+        await update.message.reply_text(f"⛔ Сизда бу учун рухсат йўқ: {PERMS['vozvrat_yuklash']}.")
+        return True
+    res, errs = nazorat.fiks_matn_parse(text, TYPE_ALIASES)
+    if errs or not res:
+        await update.message.reply_text("❌ Возврат фиксацияси ўқилмади: " + "; ".join(errs or ["маълумот йўқ"]) +
+                                        "\nНамуна:\nНоябрь — возврат\nБриллиант 1 183,85 280 $ 101 903,46\nВакс 864,31 235 $ 72 242,84\n...")
+        return True
+    await fiks_saqla(update, res, f"Telegram бот (матн), {dt.date.today()}")
     return True
+
+
+@guard
+async def photo(update: Update, ctx):
+    """Расм: Gavhar «Ноябрь — возврат» жадвали бўлса — ўқиб, тасдиқ сўрайди (OCR хато ўқиши мумкин)."""
+    msg = update.message
+    ph = msg.photo[-1] if msg.photo else msg.document
+    if not ph:
+        return
+    await msg.chat.send_action(ChatAction.TYPING)
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "rasm.jpg"
+        await (await ph.get_file()).download_to_drive(p)
+        text = await asyncio.to_thread(nazorat.rasm_matn, p)
+    if text is None:
+        return await msg.reply_text("📷 Расмни ўқиш (OCR) серверда ўрнатилмаган. Жадвални Excel файл ёки матн қилиб юборинг.")
+    if not nazorat.fiks_matnmi(text):
+        return await msg.reply_text("📷 Расмда возврат жадвали топилмади.\n"
+                                    "Возврат жадвали бўлса — тепасида ой номи ва «возврат» сўзи, қаторларда сегмент, грамм, штук, сумма кўринсин.\n"
+                                    "Фактура — Excel файл қилиб ташланг.")
+    if not has_perm(update.effective_user.id, "vozvrat_yuklash"):
+        return await msg.reply_text(f"⛔ Сизда рухсат йўқ: {PERMS['vozvrat_yuklash']}.")
+    res, errs = nazorat.fiks_matn_parse(text, TYPE_ALIASES)
+    if errs or not res:
+        return await msg.reply_text("❌ Расмдаги жадвал ўқилмади: " + "; ".join(errs or ["маълумот йўқ"]) + "\nExcel ёки матн қилиб юборинг.")
+    jami, ogoh = nazorat.fiks_tekshir_jami(res, text)
+    ctx.user_data["fiks_rasm"] = (res, jami)
+    L = ["📷 Расмдан ўқидим — ТЕКШИРИНГ:"]
+    for oy, T in sorted(res.items()):
+        L.append(f"{nazorat.oy_nom(oy)} возврати:")
+        L += [f"   • {'Браслет/Занжир' if n == 'Браслет' else n}: {x.get('gramm') or 0:,.2f} гр · {x.get('dona') or 0:,.0f} та · {x['summa']:,.2f} $" for n, x in T.items()]
+        L.append(f"   ЖАМИ: {sum(x.get('gramm') or 0 for x in T.values()):,.2f} гр · {sum(x['summa'] for x in T.values()):,.2f} $")
+    L.append("")
+    L += ([f"⚠ {x}" for x in ogoh] if ogoh else ["✅ Қаторлар йиғиндиси «Жами» билан мос, сумма ÷ грамм ҳам мос."])
+    L.append("\nРақамлар расмдаги билан бир хилми? Тўғри бўлса — «Сақлаш».")
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Сақлаш", callback_data="fr_ok"), InlineKeyboardButton("❌ Бекор", callback_data="fr_no")]])
+    await msg.reply_text("\n".join(L), reply_markup=kb)
+
+
+async def fiks_rasm_cb(update: Update, ctx):
+    q = update.callback_query
+    if not allowed(update) or not has_perm(update.effective_user.id, "vozvrat_yuklash"):
+        return await q.answer("Рухсат йўқ", show_alert=True)
+    await q.answer()
+    x = ctx.user_data.pop("fiks_rasm", None)
+    if q.data == "fr_no" or not x:
+        return await q.edit_message_text(q.message.text + ("\n\n❌ Бекор қилинди." if q.data == "fr_no" else "\n\n(эскирган — расмни қайта юборинг)"))
+    await q.edit_message_text(q.message.text + "\n\n✅ Сақланяпти…")
+    await fiks_saqla(update, x[0], f"Telegram бот (расм), {dt.date.today()}", x[1])
 
 
 @need("faktura_yuklash")
@@ -1489,6 +1552,15 @@ async def _document(update: Update, ctx):
         await f.download_to_drive(path)
         uid = update.effective_user.id
         cap = (update.message.caption or "").lower()
+        fx = await asyncio.to_thread(nazorat.fiks_excel_parse, str(path), TYPE_ALIASES)
+        if fx:  # Gavhar «Ноябрь — возврат» жадвали — возврат фиксацияси
+            if not has_perm(uid, "vozvrat_yuklash"):
+                return await update.message.reply_text(f"⛔ Сизда рухсат йўқ: {PERMS['vozvrat_yuklash']}.")
+            res, errs, jami = fx
+            if errs or not res:
+                return await update.message.reply_text("❌ Возврат жадвали ўқилмади: " + "; ".join(errs or ["маълумот йўқ"])
+                                                       + "\nЖадвал тепасида ой номи бўлсин (мас. «Ноябрь — возврат»).")
+            return await fiks_saqla(update, res, f"Excel: {name}, {dt.date.today()}", jami)
         if ctx.user_data.pop("oylik_mode", False) or re.search(r"ойлик|oylik|текшир|tekshir", cap):
             if not has_perm(uid, "faktura_yuklash"):
                 return await update.message.reply_text(f"⛔ Сизда рухсат йўқ: {PERMS['faktura_yuklash']}.")
