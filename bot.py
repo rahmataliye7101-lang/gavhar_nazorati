@@ -1374,10 +1374,10 @@ async def photo(update: Update, ctx):
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "rasm.jpg"
         await (await ph.get_file()).download_to_drive(p)
-        text = await asyncio.to_thread(nazorat.rasm_matn, p)
+        text = await asyncio.to_thread(nazorat.rasm_matn, p, TYPE_ALIASES)
     if text is None:
         return await msg.reply_text("📷 Расмни ўқиш (OCR) серверда ўрнатилмаган. Жадвални Excel файл ёки матн қилиб юборинг.")
-    if not nazorat.fiks_matnmi(text):
+    if not nazorat.fiks_matnmi(text) and not nazorat.fiks_matn_parse(text, TYPE_ALIASES)[0]:
         return await msg.reply_text("📷 Расмда возврат жадвали топилмади.\n"
                                     "Возврат жадвали бўлса — тепасида ой номи ва «возврат» сўзи, қаторларда сегмент, грамм, штук, сумма кўринсин.\n"
                                     "Фактура — Excel файл қилиб ташланг.")

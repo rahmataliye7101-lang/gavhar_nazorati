@@ -926,13 +926,52 @@ def _fnum(x):
     return float(x.replace(",", "."))
 
 
+def _qator_sonlar(l):
+    """Сегмент қаторидаги сонлар: грамм, штук, сумма, $/грамм. Минглик бўшлиқ билан ёзилган сонлар ёнма-ён турса
+    («275 102 512,09») қаерда бўлинишини сумма ÷ грамм = $/грамм текшируви билан топади."""
+    tk = re.findall(r"\d+(?:[.,]\d+)?", re.sub(r"\b(\d{1,2})[./-](20\d\d)\b|\b20\d\d\b", " ", l))
+    if not tk:
+        return []
+    def bolak(i):  # i-токендан бошланадиган мумкин бўлган сонлар: (қиймат, кейинги индекс)
+        out, txt = [], ""
+        for j in range(i, len(tk)):
+            t = tk[j]
+            if j > i and not re.fullmatch(r"\d{3}(?:[.,]\d+)?", t):
+                break
+            if j > i and re.search(r"[.,]", txt):
+                break
+            txt += t
+            out.append((float(txt.replace(",", ".")), j + 1))
+        return out
+    best = None
+    def yur(i, acc):
+        nonlocal best
+        if len(acc) > 4:
+            return
+        if i == len(tk):
+            if len(acc) == 4 and acc[0] > 0:
+                g, d, sm, p = acc
+                sc = abs(sm / g - p)
+                if best is None or sc < best[0]:
+                    best = (sc, list(acc))
+            return
+        for v, nx in bolak(i):
+            yur(nx, acc + [v])
+    yur(0, [])
+    if best and best[0] < 0.5:
+        return best[1]
+    return [_fnum(x) for x in re.findall(_NUM, re.sub(r"\b(\d{1,2})[./-](20\d\d)\b|20\d\d", " ", l))]
+
+
 def fiks_matn_parse(text, aliases):
     """Gavhar возврат фиксацияси матни (Excel дан нусха ҳам бўлади):
     «Сентябрь\nБриллиант 3 310,22 732 $ 315 471,77 $ 95,30\n...\nОктябрь\n...» → ({oy: {тур: {summa, gramm, dona}}}, хатолар).
     Сатрда сонлар: грамм, штук, сумма, $/грамм (ёки фақат сумма)."""
     yil = dt.date.today().year
-    res, errs, oy, prev = {}, [], None, None
+    res, errs, oy, prev, bare = {}, [], None, None, False
     for l in (text or "").splitlines():
+        if not l.strip():
+            continue
         ll = l.lower().replace("ё", "е")
         m = re.search(r"\b(\d{1,2})[./-](20\d\d)\b", ll)
         k = next((k for k, nm in enumerate(FOYLAR) if nm[:5] in ll), None)
@@ -950,13 +989,18 @@ def fiks_matn_parse(text, aliases):
             name = "Браслет"
         else:
             name = next((n for n, keys in aliases if any(kk in ll for kk in keys)), None)
-        nums = [_fnum(x) for x in re.findall(_NUM, re.sub(r"\b(\d{1,2})[./-](20\d\d)\b|20\d\d", " ", l))]
+        nums = _qator_sonlar(l)
         if name and not nums:
+            # номи алоҳида қаторда (мас. «Браслет» / «Занжир»), сонлари кейинги қаторда; аллақачон ўқилган бўлса - давоми
+            bare = not (oy and name in res.get(oy, {}))
             prev = name
             continue
-        if not name and prev == "Браслет" and nums and "занжир" in ll:
-            name = "Браслет"
-        prev = name
+        if not name and nums and oy and len(res.get(oy, {})) >= 2 and abs(nums[0] - sum(x.get("gramm") or 0 for x in res[oy].values())) <= 0.05:
+            prev, bare = None, False  # «Жами» қатори (сўзи ўқилмаган)
+            continue
+        if not name and prev and nums and (bare or (prev == "Браслет" and "занжир" in ll)):
+            name = prev
+        prev, bare = name, False
         if not name or not nums:
             continue
         if oy is None:
@@ -1039,17 +1083,39 @@ def fiks_excel_parse(path, aliases):
     return None
 
 
-def rasm_matn(path):
-    """Расмдаги матн (Tesseract OCR, рус). Tesseract ўрнатилмаган бўлса — None."""
-    import shutil, subprocess
+def rasm_matn(path, aliases=None):
+    """Расмдаги матн (Tesseract OCR, рус). Бир нечта усулда ўқиб, возврат жадвали энг яхши чиққанини қайтаради.
+    Tesseract ўрнатилмаган бўлса — None."""
+    import shutil, subprocess, tempfile
     exe = shutil.which("tesseract")
     if not exe:
         return None
-    try:
-        out = subprocess.run([exe, str(path), "-", "-l", "rus", "--psm", "6"], capture_output=True, text=True, timeout=60)
-        return out.stdout
-    except Exception:
-        return None
+    from PIL import Image, ImageOps
+    with tempfile.TemporaryDirectory() as td:
+        im = Image.open(path).convert("L")
+        im = ImageOps.autocontrast(im)
+        vars_ = [str(path)]
+        p2 = f"{td}/g.png"; im.save(p2); vars_.append(p2)
+        if im.width < 1400:
+            p3 = f"{td}/up.png"; im.resize((im.width * 2, im.height * 2)).save(p3); vars_.append(p3)
+        best = (-1, "")
+        for v in vars_:
+            for psm in ("6", "4", "11"):
+                try:
+                    t = subprocess.run([exe, v, "-", "-l", "rus", "--psm", psm], capture_output=True, text=True, timeout=60).stdout
+                except Exception:
+                    continue
+                if not aliases:
+                    return t
+                res, errs = fiks_matn_parse(t, aliases)
+                n = sum(len(x) for x in res.values())
+                jami, ogoh = fiks_tekshir_jami(res, t)
+                sc = n * 10 - len(ogoh)
+                if sc > best[0]:
+                    best = (sc, t)
+                if n >= 5 and not ogoh:
+                    return t
+        return best[1]
 
 
 def fiks_tekshir_jami(res, text):
@@ -1067,6 +1133,13 @@ def fiks_tekshir_jami(res, text):
         if len(ns) >= 4 and ns[0] > 0:  # грамм, штук, сумма, $/грамм
             if abs(ns[2] / ns[0] - ns[3]) > 0.05:
                 ogoh.append(f"«{l.strip()[:40]}»: сумма ÷ грамм = {ns[2] / ns[0]:.2f}, жадвалда {ns[3]:.2f}")
+    if not jami and len(res) == 1:  # «Жами» сўзи ўқилмаган (расм) — грамм йиғиндисига тенг сонли қаторни қидирамиз
+        T = next(iter(res.values()))
+        jg = sum(x.get("gramm") or 0 for x in T.values())
+        for l in (text or "").splitlines():
+            ns = [_fnum(x) for x in re.findall(_NUM, l)]
+            if len(ns) >= 2 and abs(ns[0] - jg) <= 0.05 and not re.search(r"[а-яА-Я]{4,}", l):
+                jami = dict(gramm=ns[0], summa=max(ns))
     for oy, T in res.items():
         js, jg = sum(x["summa"] for x in T.values()), sum(x.get("gramm") or 0 for x in T.values())
         if jami and (abs(jami["summa"] - js) > 1 or abs(jami["gramm"] - jg) > 0.05):
