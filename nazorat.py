@@ -927,38 +927,47 @@ def _fnum(x):
 
 
 def _qator_sonlar(l):
-    """Сегмент қаторидаги сонлар: грамм, штук, сумма, $/грамм. Минглик бўшлиқ билан ёзилган сонлар ёнма-ён турса
-    («275 102 512,09») қаерда бўлинишини сумма ÷ грамм = $/грамм текшируви билан топади."""
-    tk = re.findall(r"\d+(?:[.,]\d+)?", re.sub(r"\b(\d{1,2})[./-](20\d\d)\b|\b20\d\d\b", " ", l))
-    if not tk:
-        return []
-    def bolak(i):  # i-токендан бошланадиган мумкин бўлган сонлар: (қиймат, кейинги индекс)
+    """Сегмент қаторидаги сонлар: [грамм, штук, сумма, $/грамм]. Минглик бўшлиқ билан ёзилган сонлар ёнма-ён турса
+    («275 102 512,09») ёки расмдан ортиқча белги қўшилса, бўлинишни сумма ÷ грамм = $/грамм шарти билан топади.
+    Шарт бажарилмаса — оддий ўқиш (грамм, штук, сумма)."""
+    tk = re.findall(r"\d+(?:[.,]\d+)?", re.sub(r"\b(\d{1,2})[./-](20\d\d)\b|\b20\d\d\b|\b\d{2}\.\d{2}\s*[-–]\s*\d{2}\.\d{2}\b", " ", l))
+    if not tk or len(tk) > 14:
+        return [_fnum(x) for x in re.findall(_NUM, l)][:6]
+
+    def bolak(i):  # i-токендан бошланадиган сонлар: (қиймат, кейинги индекс)
         out, txt = [], ""
         for j in range(i, len(tk)):
             t = tk[j]
-            if j > i and not re.fullmatch(r"\d{3}(?:[.,]\d+)?", t):
-                break
-            if j > i and re.search(r"[.,]", txt):
+            if j > i and (not re.fullmatch(r"\d{3}(?:[.,]\d+)?", t) or re.search(r"[.,]", txt)):
                 break
             txt += t
             out.append((float(txt.replace(",", ".")), j + 1))
         return out
+
     best = None
+
     def yur(i, acc):
         nonlocal best
-        if len(acc) > 4:
+        if len(acc) > 6:
             return
         if i == len(tk):
-            if len(acc) == 4 and acc[0] > 0:
-                g, d, sm, p = acc
-                sc = abs(sm / g - p)
-                if best is None or sc < best[0]:
-                    best = (sc, list(acc))
+            n = len(acc)
+            for x in range(n):
+                for y in range(x + 1, n):
+                    for z in range(y + 1, n):
+                        g, sm, pr = acc[x], acc[y], acc[z]
+                        if g <= 0 or not (30 <= pr <= 300):
+                            continue
+                        sc = abs(sm / g - pr)
+                        if sc <= 0.06 and (best is None or (sc, n) < best[0]):
+                            dona = acc[x + 1] if y == x + 2 and float(acc[x + 1]).is_integer() else None
+                            best = ((sc, n), [g, dona, sm, pr])
             return
         for v, nx in bolak(i):
             yur(nx, acc + [v])
+
     yur(0, [])
-    if best and best[0] < 0.5:
+    if best:
         return best[1]
     return [_fnum(x) for x in re.findall(_NUM, re.sub(r"\b(\d{1,2})[./-](20\d\d)\b|20\d\d", " ", l))]
 
@@ -968,7 +977,7 @@ def fiks_matn_parse(text, aliases):
     «Сентябрь\nБриллиант 3 310,22 732 $ 315 471,77 $ 95,30\n...\nОктябрь\n...» → ({oy: {тур: {summa, gramm, dona}}}, хатолар).
     Сатрда сонлар: грамм, штук, сумма, $/грамм (ёки фақат сумма)."""
     yil = dt.date.today().year
-    res, errs, oy, prev, bare = {}, [], None, None, False
+    res, errs, oy, prev, bare, nomsiz = {}, [], None, None, False, []
     for l in (text or "").splitlines():
         if not l.strip():
             continue
@@ -1000,6 +1009,10 @@ def fiks_matn_parse(text, aliases):
             continue
         if not name and prev and nums and (bare or (prev == "Браслет" and "занжир" in ll)):
             name = prev
+        if not name and oy and len(nums) == 4 and nums[0] and abs(nums[2] / nums[0] - nums[3]) <= 0.06 and not re.search(r"жами|итого|jami", ll):
+            nomsiz.append((oy, nums))  # сегмент номи ўқилмаган (расм) — охирида битта етишмаган сегментга берилади
+            prev, bare = None, False
+            continue
         prev, bare = name, False
         if not name or not nums:
             continue
@@ -1007,7 +1020,9 @@ def fiks_matn_parse(text, aliases):
             errs.append("ой топилмади (мас. «Сентябрь» ёки «09.2026» деб бошланг)")
             break
         gm = re.search(r"(" + _NUM + r")\s*(гр|gr)\b", ll)
-        if gm:
+        if len(nums) == 4 and nums[0] and nums[3] and abs(nums[2] / nums[0] - nums[3]) <= 0.06:
+            gramm, dona, summa = nums[0], nums[1], nums[2]
+        elif gm:
             gramm, summa = _fnum(gm.group(1)), max(nums)
             dona = None
         elif len(nums) >= 3:
@@ -1019,6 +1034,10 @@ def fiks_matn_parse(text, aliases):
         names = ["Вакс", "Кузсиз"] if ("вакс" in ll and ("кузсиз" in ll or "кўзсиз" in ll)) else [name]
         for n in names:
             res[oy][n] = dict(summa=round(summa, 2), gramm=gramm, dona=dona)
+    for oy_, ns in nomsiz:
+        yoq = [n for n in ("Бриллиант", "Фианит", "Вакс", "Дорика", "Браслет") if n not in res.get(oy_, {})]
+        if len(res.get(oy_, {})) >= 3 and len(yoq) == 1 and sum(1 for o, _ in nomsiz if o == oy_) == 1:
+            res[oy_][yoq[0]] = dict(summa=round(ns[2], 2), gramm=ns[0], dona=ns[1], taxmin=True)
     res = {k: v for k, v in res.items() if v}
     if not res and not errs:
         errs.append("тош тури ва қиймати топилмади (мас. «Сентябрь» ва остида «Вакс 2 348,83 577 $ 219 071,37»)")
@@ -1083,37 +1102,46 @@ def fiks_excel_parse(path, aliases):
     return None
 
 
+SEG_BOSH = r"(бриллиант|брилиант|фианит|вакс|дорика|браслет|занжир|ван клиф|жами|итого)"
+
+
 def rasm_matn(path, aliases=None):
-    """Расмдаги матн (Tesseract OCR, рус). Бир нечта усулда ўқиб, возврат жадвали энг яхши чиққанини қайтаради.
-    Tesseract ўрнатилмаган бўлса — None."""
+    """Расмдаги матн (Tesseract OCR, рус). Бир неча усулда ўқиб (катталаштириш, кулранг, psm 4/6/11),
+    возврат жадвали энг тўлиқ ва текширувдан ўтган вариантни қайтаради. Tesseract йўқ бўлса — None."""
     import shutil, subprocess, tempfile
     exe = shutil.which("tesseract")
     if not exe:
         return None
-    from PIL import Image, ImageOps
     with tempfile.TemporaryDirectory() as td:
-        im = Image.open(path).convert("L")
-        im = ImageOps.autocontrast(im)
         vars_ = [str(path)]
-        p2 = f"{td}/g.png"; im.save(p2); vars_.append(p2)
-        if im.width < 1400:
-            p3 = f"{td}/up.png"; im.resize((im.width * 2, im.height * 2)).save(p3); vars_.append(p3)
-        best = (-1, "")
+        try:
+            from PIL import Image, ImageOps
+            im = ImageOps.autocontrast(Image.open(path).convert("L"))
+            if im.width < 1800:
+                k = 1800 / im.width
+                p3 = f"{td}/up.png"; im.resize((int(im.width * k), int(im.height * k)), Image.LANCZOS).save(p3); vars_.append(p3)
+            p2 = f"{td}/g.png"; im.save(p2); vars_.append(p2)
+        except Exception:
+            pass  # Pillow бўлмаса — фақат асл расм
+        best = (-999, "")
         for v in vars_:
-            for psm in ("6", "4", "11"):
+            for psm in ("4", "6", "11"):
                 try:
                     t = subprocess.run([exe, v, "-", "-l", "rus", "--psm", psm], capture_output=True, text=True, timeout=60).stdout
                 except Exception:
                     continue
+                if psm == "11":  # ҳар катак алоҳида қаторда — сегмент номи бўйича қаторларга йиғамиз
+                    t = re.sub(r"\s*\n\s*(?!" + SEG_BOSH + r")", " ", t.strip(), flags=re.I)
                 if not aliases:
                     return t
                 res, errs = fiks_matn_parse(t, aliases)
-                n = sum(len(x) for x in res.values())
+                T = next(iter(res.values()), {}) if len(res) == 1 else {}
+                ok = sum(1 for x in T.values() if x.get("gramm") and 30 <= x["summa"] / x["gramm"] <= 300)
                 jami, ogoh = fiks_tekshir_jami(res, t)
-                sc = n * 10 - len(ogoh)
+                sc = ok * 10 - 3 * len(ogoh) - sum(5 for x in T.values() if x.get("taxmin")) - (50 if len(res) != 1 else 0)
                 if sc > best[0]:
                     best = (sc, t)
-                if n >= 5 and not ogoh:
+                if ok >= 5 and jami and not ogoh and not any(x.get("taxmin") for x in T.values()):
                     return t
         return best[1]
 

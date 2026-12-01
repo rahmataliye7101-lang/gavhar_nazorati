@@ -1326,6 +1326,8 @@ async def fiks_saqla(update: Update, res, manba, jami=None):
         lst = cfg.setdefault("vozvrat_fiks", [])
         L = []
         for oy, T in sorted(res.items()):
+            for x_ in T.values():
+                x_.pop("taxmin", None)
             old = next((f for f in lst if f["oy"] == oy), None)
             if old:
                 lst.remove(old)
@@ -1374,7 +1376,11 @@ async def photo(update: Update, ctx):
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "rasm.jpg"
         await (await ph.get_file()).download_to_drive(p)
-        text = await asyncio.to_thread(nazorat.rasm_matn, p, TYPE_ALIASES)
+        try:
+            text = await asyncio.to_thread(nazorat.rasm_matn, p, TYPE_ALIASES)
+        except Exception:
+            log.exception("rasm OCR")
+            return await msg.reply_text("❌ Расмни ўқиб бўлмади. Жадвални Excel файл ёки матн қилиб юборинг.")
     if text is None:
         return await msg.reply_text("📷 Расмни ўқиш (OCR) серверда ўрнатилмаган. Жадвални Excel файл ёки матн қилиб юборинг.")
     if not nazorat.fiks_matnmi(text) and not nazorat.fiks_matn_parse(text, TYPE_ALIASES)[0]:
@@ -1387,11 +1393,16 @@ async def photo(update: Update, ctx):
     if errs or not res:
         return await msg.reply_text("❌ Расмдаги жадвал ўқилмади: " + "; ".join(errs or ["маълумот йўқ"]) + "\nExcel ёки матн қилиб юборинг.")
     jami, ogoh = nazorat.fiks_tekshir_jami(res, text)
+    if jami and not ogoh:  # ҳамма қатор «Жами» билан мос — номи ўқилмаган сегмент ҳам аниқ
+        for T in res.values():
+            for x in T.values():
+                x.pop("taxmin", None)
     ctx.user_data["fiks_rasm"] = (res, jami)
     L = ["📷 Расмдан ўқидим — ТЕКШИРИНГ:"]
     for oy, T in sorted(res.items()):
         L.append(f"{nazorat.oy_nom(oy)} возврати:")
-        L += [f"   • {'Браслет/Занжир' if n == 'Браслет' else n}: {x.get('gramm') or 0:,.2f} гр · {x.get('dona') or 0:,.0f} та · {x['summa']:,.2f} $" for n, x in T.items()]
+        L += [f"   • {'Браслет/Занжир' if n == 'Браслет' else n}: {x.get('gramm') or 0:,.2f} гр · {x['summa']:,.2f} $ · {x['summa'] / x['gramm'] if x.get('gramm') else 0:,.2f} $/гр"
+              + (" ⚠ номи ўқилмади — тахмин" if x.get("taxmin") else "") for n, x in T.items()]
         L.append(f"   ЖАМИ: {sum(x.get('gramm') or 0 for x in T.values()):,.2f} гр · {sum(x['summa'] for x in T.values()):,.2f} $")
     L.append("")
     L += ([f"⚠ {x}" for x in ogoh] if ogoh else ["✅ Қаторлар йиғиндиси «Жами» билан мос, сумма ÷ грамм ҳам мос."])
