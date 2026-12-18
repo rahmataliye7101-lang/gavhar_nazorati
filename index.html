@@ -244,7 +244,7 @@ async function loadHolat() {
     await ensureFO();
     const d = await api('/api/holat' + qs());
     const a = d.active, o = d.oxirgi, dv = d.davr;
-    const open = d.transhlar.filter(t => !isClosed(t.holat) && (t.left || 0) > 1);
+    const open = d.transhlar.filter(t => !isClosed(t.holat) && (t.left || 0) > 1).sort((a, b) => (b.sana || '').localeCompare(a.sana || '') || b.no - a.no);
     const yq = (d.royxat || []).filter(x => x.tur === 'pul' && x.kod === 'yopiq' && (x.left || 0) > 1);
     const vzQoldi = (d.fiks || []).reduce((s, f) => s + (f.left || 0), 0) + (d.qismlar || []).reduce((s, q) => s + (q.qolgan || 0), 0);
     /* 1. Asosiy — doim ochiq */
@@ -640,22 +640,30 @@ function listXato() {
 }
 
 /* ---------- TRANSHLAR ---------- */
+let NAVQ = {};
 async function loadTransh() {
   const el = $('#p-transh');
   try {
     const d = await api('/api/transhlar');
+    NAVQ = {}; d.transhlar.filter(t => t.faol !== false && !t.yopilgan_sana && t.navbat !== false && (t.left == null || t.left > 1))
+      .sort((a, b) => (a.sana || '').localeCompare(b.sana || '') || a.no - b.no).forEach((t, i) => NAVQ[t.no] = [i + 1]);
     const today = new Date().toISOString().slice(0, 10);
     el.innerHTML = `
     <button class="btn" id="newbtn">+ Yangi transh (pul berildi)</button>
     <div id="newform"></div>
-    <div class="sec">Transhlar · eng eski pul birinchi ishlatiladi</div>
+    <div class="sec">Transhlar · ochiq pullar tepada, eng yangisi birinchi</div>
+    <div class="mut" style="font-size:12px;margin:-4px 4px 4px">Ishlatilish tartibi o'zgarmagan: eng eski ochiq pul birinchi tugaydi («1-navbat»).</div>
     <div class="mut" style="font-size:12px;margin:-4px 4px 8px">«Tekshiruvda» belgisini olib tashlasangiz, o'sha pul hisobga umuman kirmaydi — qaysi pul bo'yicha tekshirishni shu bilan tanlaysiz.</div>
-    ${d.transhlar.slice().sort((a, b) => (a.sana || '').localeCompare(b.sana || '') || a.no - b.no).map((t, qi) => {
+    ${(() => { const ochiq = t => t.faol !== false && !t.yopilgan_sana && t.navbat !== false && (t.left == null || t.left > 1);
+      const asc = (a, b) => (a.sana || '').localeCompare(b.sana || '') || a.no - b.no;
+      const nav = {}; d.transhlar.filter(ochiq).sort(asc).forEach((t, i, arr) => nav[t.no] = [i + 1, arr.length]);
+      // ochiq pullar tepada (eng yangisi birinchi), keyin yopilgan / tugagan / o'chirilganlar (eng yangisi birinchi)
+      return d.transhlar.slice().sort((a, b) => (ochiq(b) - ochiq(a)) || asc(b, a)); })().map((t) => {
       const off = t.faol === false;
       const closed = !!t.yopilgan_sana, cls = off ? 'n' : closed ? 'n' : (t.holat === 'Фаол' ? 'g' : t.holat === 'Тугаган' ? 'n' : 'a');
       const pct = t.summa ? Math.min(100, (t.used || 0) / t.summa * 100) : 0;
       return `<div class="card" style="${off ? 'opacity:.6' : ''}">
-        <div class="rw"><span class="mut" style="font-size:12px">${off ? '⏸ tekshiruvdan o\'chirilgan' : t.navbat === false ? '📅 faqat eski prixod tekshiruvi uchun' : (qi + 1) + '-navbat' + (qi === 0 ? ' · birinchi tugaydi' : '')}</span>
+        <div class="rw"><span class="mut" style="font-size:12px">${off ? '⏸ tekshiruvdan o\'chirilgan' : t.navbat === false ? '📅 faqat eski prixod tekshiruvi uchun' : (t.no in NAVQ ? NAVQ[t.no][0] + '-navbat' + (NAVQ[t.no][0] === 1 ? ' · hozir shu ishlatilyapti, birinchi tugaydi' : '') : (t.yopilgan_sana ? '🔒 yopilgan' : t.left != null && t.left <= 1 ? '✅ tugagan' : ''))}</span>
           ${can('transh_qoshish') ? `<label class="rw" style="gap:6px;font-size:12px;cursor:pointer"><input type="checkbox" ${off ? '' : 'checked'} onchange="trFaol(${t.no}, this.checked)" style="width:18px;height:18px">Tekshiruvda</label>` : ''}</div>
         <div class="rw"><b>Transh №${t.no} · ${dmy(t.sana)}</b><span class="bd ${cls}">${off ? 'O\'chirilgan' : t.navbat === false ? '📅 Eski oy' : closed ? 'Yopilgan ' + dm(t.yopilgan_sana) : holatL(t.holat)}</span></div>
         <div class="mut">${usd(t.summa)} · birja ${t.birja} · lom ${fmt(t.lom, 2)}</div>

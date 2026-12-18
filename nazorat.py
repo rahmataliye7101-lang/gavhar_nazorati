@@ -843,8 +843,9 @@ def fiks_fifo(cfg, r, g, s, chegara, pul_1gr):
     if not narxlar:
         return False
     yaqin = min(abs(f1 - p_) for p_ in narxlar)
-    if pul_1gr and abs(f1 - pul_1gr) < yaqin:
-        return False  # пул нархига яқинроқ — янги товар, пул хатоси
+    if pul_1gr and f1 > pul_1gr and abs(f1 - pul_1gr) < yaqin:
+        return False  # пул нархидан ҚИММАТ ва пулга яқинроқ — янги товар, Gavhar қиммат ёзган (пул хатоси)
+    # пул нархидан АРЗОН (±чегарадан ташқари) — возврат товар (18.12.2026: ноябр возврат нархлари пулдан арзон, «арзон» хато чиқмасин)
     if yaqin > 3.0:
         return False  # ҳеч бир возврат нархига ўхшамайди
     f = next((f for f in oylar if fiks_oy_qoldi(f) >= s - 1), None)
